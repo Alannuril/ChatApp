@@ -1,45 +1,69 @@
+// app/chat.tsx
+import NetInfo from "@react-native-community/netinfo";
+import * as FileSystem from "expo-file-system";
+import * as ImagePicker from "expo-image-picker";
+import { router } from "expo-router";
+import { onAuthStateChanged, signOut, User } from "firebase/auth";
+import { addDoc, onSnapshot, orderBy, query, serverTimestamp } from "firebase/firestore";
+import { getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  View,
-  TextInput,
+  ActivityIndicator,
+  Alert,
   Button,
   FlatList,
-  Text,
-  StyleSheet,
   Image,
+  StyleSheet,
+  Text,
+  TextInput,
   TouchableOpacity,
-  Alert,
-  Platform,
-  ActivityIndicator,
+  View,
 } from "react-native";
-import { useEffect, useState } from "react";
-import { onSnapshot, addDoc, orderBy, query, serverTimestamp } from "firebase/firestore";
 import { auth, messagesRef, storage } from "../firebase/config";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as ImagePicker from "expo-image-picker";
-import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
-import { onAuthStateChanged, User, signOut } from "firebase/auth";
-import { router } from "expo-router";
-import * as FileSystem from 'expo-file-system';
+
+import { clearOutbox, getMessages, getOutbox, pushOutbox, saveMessages } from "../utils/chatStorage";
 
 interface Message {
   id: string;
   text?: string;
   user: string;
   imageUrl?: string;
-  createdAt: any;
+  createdAt: unknown;
+  _localId?: string;
+}
+
+interface OutboxItem {
+  type: "text" | "image";
+  text?: string;
+  imageBase64?: string;
+  user: string;
+  userUid: string;
+  createdAt: number;
+  _localId: string;
 }
 
 export default function ChatPage() {
   const [msg, setMsg] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
   const [user, setUser] = useState<User | null>(null);
-  const [isAuthReady, setIsAuthReady] = useState(false); // Add this
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [isConnected, setIsConnected] = useState<boolean | null>(null);
+  const outboxFlushLock = useRef(false);
 
-  // Monitor auth state changes
+  // monitor connection
+  useEffect(() => {
+    const unsub = NetInfo.addEventListener(state => {
+      setIsConnected(state.isConnected);
+    });
+    NetInfo.fetch().then(state => setIsConnected(state.isConnected));
+    return () => unsub();
+  }, []);
+
+  // auth state
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
-      setIsAuthReady(true); // Auth state is ready
+      setIsAuthReady(true);
       if (!currentUser) {
         router.replace("/");
       }
@@ -47,79 +71,97 @@ export default function ChatPage() {
     return () => unsubscribe();
   }, []);
 
+  // load cached messages and subscribe to server
   useEffect(() => {
-    // Request permission for image picker
-    (async () => {
-      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert('Permission needed', 'Sorry, we need camera roll permissions to make this work!');
-      }
-    })();
-  }, []);
+    if (!isAuthReady) return;
 
-  useEffect(() => {
-    // Only fetch messages if user is authenticated AND auth is ready
-    if (!user || !isAuthReady) return;
-
-    const loadCachedMessages = async () => {
-      try {
-        const cached = await AsyncStorage.getItem("cachedMessages");
-        if (cached) {
-          setMessages(JSON.parse(cached));
-        }
-      } catch (error) {
-        console.error("Error loading cached messages:", error);
-      }
+    const loadCached = async () => {
+      const cached = getMessages();
+      if (cached?.length) setMessages(cached as Message[]);
     };
+    loadCached();
 
-    loadCachedMessages();
+    // subscribe to firestore
+    const q = query(messagesRef, orderBy("createdAt", "asc"));
+    const unsub = onSnapshot(
+      q,
+      snapshot => {
+        const list: Message[] = [];
+        snapshot.forEach(doc => {
+          const data = doc.data();
+          list.push({
+            id: doc.id,
+            text: data.text || "",
+            user: data.user || "Unknown",
+            imageUrl: data.imageUrl || "",
+            createdAt: data.createdAt,
+          } as Message);
+        });
+        setMessages(list);
+        saveMessages(list);
+      },
+      err => {
+        console.error("onSnapshot error", err);
+      }
+    );
 
-    // Add longer delay to ensure user token is properly set
-    const timer = setTimeout(() => {
-      const q = query(messagesRef, orderBy("createdAt", "asc"));
+    return () => unsub();
+  }, [isAuthReady]);
 
-      const unsubscribe = onSnapshot(
-        q,
-        (snapshot) => {
-          const list: Message[] = [];
-          snapshot.forEach((doc) => {
-            const data = doc.data();
-            if (data) {
-              list.push({ 
-                id: doc.id, 
-                text: data.text || '',
-                user: data.user || 'Unknown',
-                imageUrl: data.imageUrl || '',
-                createdAt: data.createdAt
-              } as Message);
-            }
-          });
-          setMessages(list);
-          
-          AsyncStorage.setItem("cachedMessages", JSON.stringify(list))
-            .catch(error => console.error("Error caching messages:", error));
-        },
-        (error) => {
-          console.error("Error fetching messages:", error);
-          if (error.code === 'permission-denied') {
-            Alert.alert(
-              "Setup Required", 
-              "Please update Firestore rules in Firebase Console:\n\nFirestore → Rules → Add:\nallow read, write: if request.auth != null;",
-              [
-                { text: "OK" }
-              ]
-            );
-          } else {
-            Alert.alert("Error", `Failed to load messages: ${error.message}`);
+  // flush outbox when regain connection
+  useEffect(() => {
+    if (isConnected) {
+      flushOutbox();
+    }
+  }, [isConnected]);
+
+  const flushOutbox = async () => {
+    if (outboxFlushLock.current) return;
+    outboxFlushLock.current = true;
+    try {
+      const items = getOutbox() as OutboxItem[];
+      if (!items || !items.length) {
+        outboxFlushLock.current = false;
+        return;
+      }
+
+      for (const item of items) {
+        try {
+          if (item.type === "text") {
+            await addDoc(messagesRef, {
+              text: item.text,
+              user: item.user,
+              createdAt: serverTimestamp(),
+            });
+          } else if (item.type === "image" && item.imageBase64) {
+            const filename = `images/${Date.now()}_${item.userUid || "unknown"}.jpg`;
+            const storageRef = ref(storage, filename);
+
+            const response = await fetch(`data:image/jpeg;base64,${item.imageBase64}`);
+            const blob = await response.blob();
+
+            await uploadBytes(storageRef, blob);
+            const downloadURL = await getDownloadURL(storageRef);
+
+            await addDoc(messagesRef, {
+              user: item.user,
+              imageUrl: downloadURL,
+              createdAt: serverTimestamp(),
+            });
           }
+        } catch (e) {
+          console.error("flushOutbox item error", e);
+          throw e;
         }
-      );
+      }
 
-      return () => unsubscribe();
-    }, 2000); // Increase delay to 2 seconds
-
-    return () => clearTimeout(timer);
-  }, [user, isAuthReady]); // Add isAuthReady dependency
+      await clearOutbox();
+    } catch (e) {
+      console.error("flushOutbox error", e);
+    } finally {
+      outboxFlushLock.current = false;
+    }
+  };
 
   const handleLogout = async () => {
     try {
@@ -136,20 +178,43 @@ export default function ChatPage() {
       return;
     }
 
-    try {
-      await addDoc(messagesRef, {
-        text: msg.trim(),
-        user: user.email,
-        createdAt: serverTimestamp(),
-      });
-      setMsg("");
-    } catch (error: any) {
-      console.error("Error sending message:", error);
-      if (error.code === 'permission-denied') {
-        Alert.alert("Permission Error", "You don't have permission to send messages.");
-      } else {
-        Alert.alert("Error", "Failed to send message. Please try again.");
+    const payload: OutboxItem = {
+      type: "text",
+      text: msg.trim(),
+      user: user.email,
+      userUid: user.uid,
+      createdAt: Date.now(),
+      _localId: `local-${Date.now()}`
+    };
+
+    setMessages(prev => [
+      ...prev,
+      {
+        id: payload._localId,
+        text: payload.text,
+        user: payload.user,
+        createdAt: payload.createdAt,
+        _localId: payload._localId
       }
+    ]);
+
+    setMsg("");
+
+    if (isConnected) {
+      try {
+        await addDoc(messagesRef, {
+          text: payload.text,
+          user: payload.user,
+          createdAt: serverTimestamp()
+        });
+      } catch (e) {
+        console.error("sendMessage online error", e);
+        await pushOutbox(payload);
+        Alert.alert("Queued", "Message queued for sending due to network issue.");
+      }
+    } else {
+      await pushOutbox(payload);
+      Alert.alert("Offline", "You're offline — message saved and will be sent when online.");
     }
   };
 
@@ -161,8 +226,7 @@ export default function ChatPage() {
 
     try {
       const permissionResult = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      
-      if (permissionResult.granted === false) {
+      if (!permissionResult.granted) {
         Alert.alert("Permission required", "Permission to access camera roll is required!");
         return;
       }
@@ -171,48 +235,71 @@ export default function ChatPage() {
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: true,
         aspect: [4, 3],
-        quality: 0.5,
+        quality: 0.6,
+        base64: true,
       });
 
-      if (result.canceled || !result.assets?.[0]?.uri) {
-        return;
+      if (result.canceled || !result.assets?.[0]?.uri) return;
+
+      const asset = result.assets[0];
+      let base64 = asset.base64;
+
+      if (!base64) {
+        base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: "base64" });
+        if (!base64) throw new Error("Failed to read image");
       }
 
-      const uri = result.assets[0].uri;
-      
-      Alert.alert("Uploading", "Please wait while image is being uploaded...");
-
-      // Fixed: Use string constant instead of EncodingType
-      const base64 = await FileSystem.readAsStringAsync(uri, {
-        encoding: 'base64',
-      });
-
-      // Convert base64 to blob
-      const response = await fetch(`data:image/jpeg;base64,${base64}`);
-      const blob = await response.blob();
-
-      const filename = `images/${Date.now()}_${user.uid}.jpg`;
-      const storageRef = ref(storage, filename);
-
-      await uploadBytes(storageRef, blob);
-      const downloadURL = await getDownloadURL(storageRef);
-
-      await addDoc(messagesRef, {
+      const payload: OutboxItem = {
+        type: "image",
+        imageBase64: base64,
         user: user.email,
-        imageUrl: downloadURL,
-        createdAt: serverTimestamp(),
-      });
+        userUid: user.uid,
+        createdAt: Date.now(),
+        _localId: `local-img-${Date.now()}`
+      };
 
-      Alert.alert("Success", "Image sent successfully!");
+      setMessages(prev => [
+        ...prev,
+        {
+          id: payload._localId,
+          user: payload.user,
+          imageUrl: `data:image/jpeg;base64,${payload.imageBase64}`,
+          createdAt: payload.createdAt,
+          _localId: payload._localId
+        }
+      ]);
 
-    } catch (error: any) {
-      console.error("Error sending image:", error);
-      console.error("Error details:", JSON.stringify(error));
-      Alert.alert("Error", `Failed to send image: ${error.message}`);
+      if (isConnected) {
+        try {
+          const filename = `images/${Date.now()}_${user.uid}.jpg`;
+          const storageRef = ref(storage, filename);
+          const response = await fetch(`data:image/jpeg;base64,${payload.imageBase64}`);
+          const blob = await response.blob();
+
+          await uploadBytes(storageRef, blob);
+          const downloadURL = await getDownloadURL(storageRef);
+
+          await addDoc(messagesRef, {
+            user: user.email,
+            imageUrl: downloadURL,
+            createdAt: serverTimestamp(),
+          });
+        } catch (e) {
+          console.error("sendImage upload error", e);
+          await pushOutbox(payload);
+          Alert.alert("Queued", "Image queued for sending due to network issue.");
+        }
+      } else {
+        await pushOutbox(payload);
+        Alert.alert("Offline", "You're offline — image queued and will be sent when online.");
+      }
+    } catch (error) {
+      console.error("sendImage error", error);
+      Alert.alert("Error", `Failed to send image: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
-  // Show loading while auth is initializing
+  // render
   if (!isAuthReady) {
     return (
       <View style={styles.loadingContainer}>
@@ -232,7 +319,7 @@ export default function ChatPage() {
 
   return (
     <View style={styles.container}>
-      {/* Header with logout */}
+      {/* Header */}
       <View style={styles.header}>
         <Text style={styles.headerTitle}>Chat Room</Text>
         <TouchableOpacity onPress={handleLogout} style={styles.logoutButton}>
@@ -267,12 +354,10 @@ export default function ChatPage() {
               </Text>
             ) : null}
             {item.imageUrl ? (
-              <Image 
-                source={{ uri: item.imageUrl }} 
+              <Image
+                source={{ uri: item.imageUrl }}
                 style={styles.image}
-                onError={(error) => {
-                  console.error("Image loading error:", error);
-                }}
+                onError={(error) => console.error("Image loading error:", error)}
               />
             ) : null}
           </View>
@@ -293,12 +378,11 @@ export default function ChatPage() {
           multiline
           maxLength={500}
         />
-        <Button 
-          title="Send" 
+        <Button
+          title="Send"
           onPress={sendMessage}
           disabled={!msg.trim()}
         />
-
         <TouchableOpacity onPress={sendImage} style={styles.imageButton}>
           <Text style={styles.cameraIcon}>📷</Text>
         </TouchableOpacity>
@@ -308,121 +392,27 @@ export default function ChatPage() {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-  },
+  /* same styles as before, keep them identical */
+  container: { flex: 1, backgroundColor: '#fff' },
   header: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 15,
-    borderBottomWidth: 1,
-    borderColor: '#E5E5EA',
-    backgroundColor: '#f8f9fa',
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    padding: 15, borderBottomWidth: 1, borderColor: '#E5E5EA', backgroundColor: '#f8f9fa'
   },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-  },
-  logoutButton: {
-    backgroundColor: '#ff4444',
-    paddingHorizontal: 15,
-    paddingVertical: 8,
-    borderRadius: 15,
-  },
-  logoutText: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: 'bold',
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#fff',
-  },
-  loadingText: {
-    fontSize: 16,
-    color: '#666',
-  },
-  msgBox: {
-    padding: 12,
-    borderRadius: 12,
-    marginVertical: 4,
-    maxWidth: "80%",
-    shadowColor: "#000",
-    shadowOffset: {
-      width: 0,
-      height: 1,
-    },
-    shadowOpacity: 0.1,
-    shadowRadius: 2,
-    elevation: 2,
-  },
-  myMsg: { 
-    backgroundColor: "#007AFF", 
-    alignSelf: "flex-end",
-  },
-  otherMsg: { 
-    backgroundColor: "#E5E5EA", 
-    alignSelf: "flex-start",
-  },
-  sender: { 
-    fontSize: 12, 
-    fontWeight: "600", 
-    marginBottom: 4,
-  },
-  messageText: {
-    fontSize: 16,
-    lineHeight: 20,
-  },
-  inputRow: {
-    flexDirection: "row",
-    padding: 10,
-    borderTopWidth: 1,
-    borderColor: "#E5E5EA",
-    alignItems: "flex-end",
-    backgroundColor: '#fff',
-  },
-  input: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 20,
-    padding: 12,
-    marginRight: 10,
-    borderColor: "#E5E5EA",
-    maxHeight: 100,
-    fontSize: 16,
-  },
-  image: { 
-    width: 200, 
-    height: 150, 
-    marginTop: 8, 
-    borderRadius: 12,
-    resizeMode: 'cover',
-  },
-  imageButton: {
-    marginLeft: 8,
-    padding: 8,
-    borderRadius: 20,
-    backgroundColor: '#007AFF',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  cameraIcon: {
-    fontSize: 20,
-    color: '#fff',
-  },
-  emptyContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingTop: 50,
-  },
-  emptyText: {
-    fontSize: 16,
-    color: '#666',
-    textAlign: 'center',
-  },
+  headerTitle: { fontSize: 18, fontWeight: 'bold' },
+  logoutButton: { backgroundColor: '#ff4444', paddingHorizontal: 15, paddingVertical: 8, borderRadius: 15 },
+  logoutText: { color: '#fff', fontSize: 14, fontWeight: 'bold' },
+  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#fff' },
+  loadingText: { fontSize: 16, color: '#666' },
+  msgBox: { padding: 12, borderRadius: 12, marginVertical: 4, maxWidth: "80%", shadowColor: "#000", shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
+  myMsg: { backgroundColor: "#007AFF", alignSelf: "flex-end" },
+  otherMsg: { backgroundColor: "#E5E5EA", alignSelf: "flex-start" },
+  sender: { fontSize: 12, fontWeight: "600", marginBottom: 4 },
+  messageText: { fontSize: 16, lineHeight: 20 },
+  inputRow: { flexDirection: "row", padding: 10, borderTopWidth: 1, borderColor: "#E5E5EA", alignItems: "flex-end", backgroundColor: '#fff' },
+  input: { flex: 1, borderWidth: 1, borderRadius: 20, padding: 12, marginRight: 10, borderColor: "#E5E5EA", maxHeight: 100, fontSize: 16 },
+  image: { width: 200, height: 150, marginTop: 8, borderRadius: 12, resizeMode: 'cover' },
+  imageButton: { marginLeft: 8, padding: 8, borderRadius: 20, backgroundColor: '#007AFF', justifyContent: 'center', alignItems: 'center' },
+  cameraIcon: { fontSize: 20, color: '#fff' },
+  emptyContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingTop: 50 },
+  emptyText: { fontSize: 16, color: '#666', textAlign: 'center' },
 });

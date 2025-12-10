@@ -11,6 +11,8 @@ import {
   onAuthStateChanged 
 } from "firebase/auth";
 
+import { saveAuth, getAuth } from "../utils/chatStorage";
+
 export default function IndexPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -18,10 +20,14 @@ export default function IndexPage() {
   const [isAuthenticating, setIsAuthenticating] = useState(false);
 
   useEffect(() => {
+    // Faster auto-login (MMKV)
+    const cached = getAuth();
+    if (cached) {
+      router.replace("/chat");
+    }
+
     const unsubscribe = onAuthStateChanged(auth, (user) => {
-      if (user) {
-        router.replace("/chat");
-      }
+      if (user) router.replace("/chat");
       setIsLoading(false);
     });
 
@@ -37,29 +43,13 @@ export default function IndexPage() {
     setIsAuthenticating(true);
     try {
       await signInWithEmailAndPassword(auth, email.trim(), password);
+
+      // Save minimal info for auto-login
+      const u = auth.currentUser;
+      if (u) saveAuth({ uid: u.uid, email: u.email });
+
     } catch (err: any) {
       Alert.alert("Login Error", err.message);
-    } finally {
-      setIsAuthenticating(false);
-    }
-  };
-
-  const register = async () => {
-    if (!email.trim() || !password.trim()) {
-      Alert.alert("Error", "Please fill in both email and password");
-      return;
-    }
-
-    if (password.length < 6) {
-      Alert.alert("Error", "Password must be at least 6 characters");
-      return;
-    }
-
-    setIsAuthenticating(true);
-    try {
-      await createUserWithEmailAndPassword(auth, email.trim(), password);
-    } catch (err: any) {
-      Alert.alert("Register Error", err.message);
     } finally {
       setIsAuthenticating(false);
     }
@@ -105,19 +95,11 @@ export default function IndexPage() {
 
       <View style={{ height: 10 }} />
 
-      {/* 🔥 TOMBOL MENUJU REGISTER PAGE */}
       <TouchableOpacity onPress={() => router.push("/register")}>
         <Text style={styles.registerLink}>
           Belum punya akun? Daftar di sini
         </Text>
       </TouchableOpacity>
-
-      {isAuthenticating && (
-        <View style={styles.authenticatingContainer}>
-          <ActivityIndicator size="small" color="#007AFF" />
-          <Text style={styles.authenticatingText}>Please wait...</Text>
-        </View>
-      )}
     </View>
   );
 }
@@ -149,17 +131,6 @@ const styles = StyleSheet.create({
   loadingText: {
     marginTop: 10,
     fontSize: 16,
-    color: '#666',
-  },
-  authenticatingContainer: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginTop: 20,
-  },
-  authenticatingText: {
-    marginLeft: 10,
-    fontSize: 14,
     color: '#666',
   },
   registerLink: {

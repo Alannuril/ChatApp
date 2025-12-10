@@ -4,10 +4,12 @@ import { createUserWithEmailAndPassword } from "firebase/auth";
 import { auth } from "../firebase/config";
 import { router } from "expo-router";
 
+import { saveAuth } from "../utils/chatStorage";
+
 export default function RegisterPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [isLoading, setIsLoading] = useState(false); 
+  const [isLoading, setIsLoading] = useState(false);
 
   const handleRegister = async () => {
     if (!email.trim() || !password.trim()) {
@@ -20,36 +22,34 @@ export default function RegisterPage() {
       return;
     }
 
-    setIsLoading(true); 
+    setIsLoading(true);
     try {
       await createUserWithEmailAndPassword(auth, email.trim(), password);
-      Alert.alert(
-        "Berhasil", 
-        "Akun berhasil dibuat! Anda akan diarahkan ke chat.",
-        [
-          { 
-            text: "OK", 
-            onPress: () => {
-              // Small delay before redirect
-              setTimeout(() => {
-                router.replace("/chat");
-              }, 500);
-            }
+
+      const u = auth.currentUser;
+      if (u) saveAuth({ uid: u.uid, email: u.email });
+
+      Alert.alert("Berhasil", "Akun berhasil dibuat!", [
+        {
+          text: "OK",
+          onPress: () => {
+            setTimeout(() => {
+              router.replace("/chat");
+            }, 300);
           }
-        ]
-      );
+        }
+      ]);
+
     } catch (error: any) {
-      let errorMessage = "Gagal mendaftar";
-      if (error.code === 'auth/email-already-in-use') {
-        errorMessage = "Email sudah terdaftar";
-      } else if (error.code === 'auth/invalid-email') {
-        errorMessage = "Format email tidak valid";
-      } else if (error.code === 'auth/weak-password') {
-        errorMessage = "Password terlalu lemah";
-      }
-      Alert.alert("Gagal mendaftar", errorMessage);
+
+      let msg = "Gagal mendaftar";
+      if (error.code === "auth/email-already-in-use") msg = "Email sudah terdaftar";
+      if (error.code === "auth/invalid-email") msg = "Format email tidak valid";
+      if (error.code === "auth/weak-password") msg = "Password terlalu lemah";
+
+      Alert.alert("Error", msg);
     } finally {
-      setIsLoading(false); 
+      setIsLoading(false);
     }
   };
 
@@ -99,37 +99,10 @@ export default function RegisterPage() {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    padding: 20,
-    justifyContent: "center",
-  },
-  title: {
-    fontSize: 26,
-    textAlign: "center",
-    marginBottom: 18,
-    fontWeight: "600",
-  },
-  input: {
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 10,
-    marginBottom: 12,
-    borderColor: "#ccc",
-  },
-  loginLink: {
-    marginTop: 15,
-    textAlign: "center",
-    color: "blue",
-  },
-  loadingContainer: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginTop: 15,
-  },
-  loadingText: {
-    marginLeft: 10,
-    color: '#666',
-  },
+  container: { flex: 1, padding: 20, justifyContent: "center" },
+  title: { fontSize: 26, textAlign: "center", marginBottom: 18, fontWeight: "600" },
+  input: { borderWidth: 1, borderRadius: 8, padding: 10, marginBottom: 12, borderColor: "#ccc" },
+  loginLink: { marginTop: 15, textAlign: "center", color: "blue" },
+  loadingContainer: { flexDirection: "row", justifyContent: "center", alignItems: "center", marginTop: 15 },
+  loadingText: { marginLeft: 10, color: "#666" }
 });
